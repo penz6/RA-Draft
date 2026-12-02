@@ -8,6 +8,40 @@
     deadlineEmailForm.requestSubmit();
   });
 
+  const busyDaysCalendar = document.querySelector("[data-busy-days-calendar]");
+  if (busyDaysCalendar) {
+    const status = busyDaysCalendar.querySelector("[data-busy-days-status]");
+    busyDaysCalendar.addEventListener("submit", async (event) => {
+      const form = event.target;
+      const button = event.submitter;
+      if (!button) return;
+      event.preventDefault();
+      if (button.hasAttribute("aria-disabled")) return;
+      button.setAttribute("aria-disabled", "true");
+
+      const body = new URLSearchParams(new FormData(form));
+      body.set(button.name, button.value);
+      try {
+        const response = await fetch(form.getAttribute("action"), {
+          method: "POST",
+          headers: { Accept: "application/json", "X-RA-Draft-Async": "1" },
+          redirect: "error",
+          keepalive: true,
+          body,
+        });
+        if (!response.ok) throw new Error("Busy day update failed");
+        const { busy, message } = await response.json();
+        button.value = busy ? "remove" : "add";
+        button.setAttribute("aria-pressed", String(busy));
+        status.textContent = message;
+      } catch {
+        status.textContent = `Couldn’t save ${button.getAttribute("aria-label")}. Try again.`;
+      } finally {
+        button.removeAttribute("aria-disabled");
+      }
+    });
+  }
+
   const navToggle = document.querySelector("[data-nav-toggle]");
   const primaryNav = document.querySelector("[data-primary-nav]");
   if (navToggle && primaryNav) {

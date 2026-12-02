@@ -3,24 +3,48 @@
 {% block content %}
 <a class="back-link" href="{{ url_for('dashboard') }}">&larr; Dashboard</a>
 <h1>My busy days</h1>
-<section class="card">
-  <p>Mark dates you’d prefer to avoid. Only you see these reminders when picking duty or reviewing a swap. You can still take a marked shift.</p>
-  <form method="post" class="grid-form">
-    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
-    <label class="field">Busy date<input type="date" name="day" required></label>
-    <div class="form-actions"><button class="button" name="action" value="add">Add day</button></div>
-  </form>
-  {% if dates %}
-  <ul>
-    {% for day in dates %}
-    <li><form method="post">
-      <input type="hidden" name="csrf" value="{{ csrf_token() }}">
-      <input type="hidden" name="day" value="{{ day }}">
-      <time datetime="{{ day }}">{{ day|date_label }}</time>
-      <button class="button ghost small" name="action" value="remove" aria-label="Remove {{ day }}">Remove</button>
-    </form></li>
-    {% endfor %}
-  </ul>
-  {% else %}<p>No busy days marked.</p>{% endif %}
+<section class="card busy-days-calendar" data-busy-days-calendar>
+  <p>Click a date to mark it busy. Click it again to clear it. Changes save automatically.</p>
+  <p>Only you see these reminders when picking duty or reviewing a swap. You can still take a shift on a busy day.</p>
+  <div class="busy-days-month">
+    {% if previous_month %}
+    <a class="button ghost busy-days-previous" href="{{ url_for('busy_days', month=previous_month) }}" aria-label="Previous month" title="Previous month">&larr;</a>
+    {% endif %}
+    <h2 id="busy-days-month-label">{{ month_label }}</h2>
+    {% if next_month %}
+    <a class="button ghost busy-days-next" href="{{ url_for('busy_days', month=next_month) }}" aria-label="Next month" title="Next month">&rarr;</a>
+    {% endif %}
+  </div>
+  <table aria-labelledby="busy-days-month-label">
+    <thead>
+      <tr>
+        {% for weekday in ('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday') %}
+        <th scope="col"><abbr title="{{ weekday }}">{{ weekday[:3] }}</abbr></th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for week in weeks %}
+      <tr>
+        {% for day in week %}
+        <td>
+          {% if day %}
+          {% set iso_day = selected_month ~ ('-%02d'|format(day)) %}
+          {% set busy = iso_day in dates %}
+          <form method="post" action="{{ url_for('busy_days') }}">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="day" value="{{ iso_day }}">
+            <button class="busy-days-day" type="submit" name="action" value="{{ 'remove' if busy else 'add' }}" aria-label="{{ iso_day|date_label }}" aria-pressed="{{ 'true' if busy else 'false' }}"{% if iso_day == today %} aria-current="date"{% endif %}>
+              {{ day }}<span class="busy-days-check" aria-hidden="true">&#10003;</span>
+            </button>
+          </form>
+          {% endif %}
+        </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="busy-days-status" role="status" data-busy-days-status></p>
 </section>
 {% endblock %}
