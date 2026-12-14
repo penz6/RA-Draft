@@ -175,6 +175,7 @@ class SwapPastGuardTestCase(unittest.TestCase):
                 f"/swaps/session/{data['session_id']}/manager-swap",
                 data={
                     "csrf": csrf,
+                    "google_calendar_updated": "1",
                     "first_assignment_id": str(data["past_assignment"]),
                     "second_assignment_id": str(data["future_assignment"]),
                 },
@@ -247,7 +248,7 @@ class SwapPastGuardTestCase(unittest.TestCase):
             response = self.request(
                 "post",
                 "/swaps/batch/stale-hra/hra-review",
-                data={"csrf": csrf, "action": "APPROVE"},
+                data={"csrf": csrf, "action": "APPROVE", "google_calendar_updated": "1"},
             )
         self.assertEqual(response.status_code, 302)
         with app.app_context():

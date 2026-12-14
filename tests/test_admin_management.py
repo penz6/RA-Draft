@@ -573,6 +573,29 @@ class AdminManagementTestCase(unittest.TestCase):
         self.assertIn("Oak Fall Draft", admin_dash_html)
         self.assertIn('href="/admin"', admin_dash_html)
 
+    def test_impersonation_ends_when_original_admin_loses_access(self):
+        admin = self.add_admin()
+        target = self.add_user(sub="target", email="target@rwu.edu", name="Target",
+                               building_id=self.add_building())
+        for role, disabled, lite in [("RA", 0, 0), ("ADMIN", 1, 0), ("ADMIN", 0, 1)]:
+            with self.subTest(role=role, disabled=disabled, lite=lite):
+                with app.app_context():
+                    db().execute("UPDATE users SET role='ADMIN', disabled=0, admin_lite=0 WHERE id=?", (admin,))
+                    db().commit()
+                csrf = self.login_as(admin)
+                self.request("post", f"/admin/impersonate/{target}", data={"csrf": csrf})
+                self.assertEqual(self.request("get", "/dashboard").status_code, 200)
+                with app.app_context():
+                    db().execute("UPDATE users SET role=?,disabled=?,admin_lite=? WHERE id=?",
+                                 (role, disabled, lite, admin))
+                    db().commit()
+                response = self.request("get", "/dashboard")
+                self.assertEqual(response.status_code, 302)
+                self.assertTrue(response.location.endswith("/login"))
+                with self.client.session_transaction() as sess:
+                    self.assertNotIn("uid", sess)
+                    self.assertNotIn("impersonator_uid", sess)
+
     def test_impersonation_security_protections(self):
         building_id = self.add_building()
         admin_id = self.add_admin()

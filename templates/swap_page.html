@@ -175,7 +175,7 @@
             <select id="swap-partner-select" name="swap_partner" required>
               <option value="">Choose an RA</option>
               {% for p in other_participants %}
-              <option value="{{ p.id }}">{{ p.name }}</option>
+              <option value="{{ p.user_id }}">{{ p.name }}</option>
               {% endfor %}
             </select>
           </label>
@@ -224,7 +224,6 @@
 </section>
 {% endif %}
 
-{% set my_swaps = participant_swap_batches(draft.id, me.id) %}
 {% if my_swaps %}
 <section class="card">
   <div class="section-head">
@@ -242,7 +241,7 @@
           <h3>Swap with {{ batch.other_name }}</h3>
           <p>
             {% if batch.manager_manual %}
-              Manual swap by {{ batch.manager_name or 'HRA/Admin' }}
+              Manual swap by {{ batch.reviewer_name or 'HRA/Admin' }}
             {% else %}
               Requested by {{ batch.requester_name }}
             {% endif %}
@@ -292,7 +291,7 @@
   <summary class="swap-history-summary">
     <span>
       <h2>Session swap history</h2>
-      <p>Completed, rejected, and cancelled swaps for this session.</p>
+      <p>Completed, rejected, and cancelled swaps for closed sessions in this building.</p>
     </span>
     <span class="count-badge">{{ history|length }}</span>
   </summary>

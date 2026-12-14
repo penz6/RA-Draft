@@ -181,26 +181,20 @@ def _topics_for_committed_request():
         topics.add("dashboard:all")
     elif endpoint in {"session_status", "update_date_order", "delete_session"}:
         topics.add("dashboard:all")
-    elif endpoint in {"request_swap_batch", "target_review_swap", "hra_review_swap", "cancel_swap_batch"}:
-        raw_session_id = view_args.get("session_id")
-        if raw_session_id is not None:
-            try:
-                topics.add(_topic("session", raw_session_id))
-            except (TypeError, ValueError):
-                pass
-        # For batch routes, find the session from the batch
+    elif endpoint in {
+        "manager_manual_swap", "request_swap_batch", "target_review_swap",
+        "hra_review_swap", "cancel_swap_batch",
+    }:
+        for session_id in getattr(g, "swap_session_ids", ()):
+            topics.add(_topic("session", session_id))
         batch_id = view_args.get("batch_id")
         if batch_id is not None:
-            try:
-                from core import db as get_db
-                swap_row = get_db().execute(
-                    "SELECT session_id FROM duty_swap_requests WHERE batch_id=? LIMIT 1",
-                    (batch_id,),
-                ).fetchone()
-                if swap_row:
-                    topics.add(_topic("session", swap_row["session_id"]))
-            except Exception:
-                pass
+            swap_row = db().execute(
+                "SELECT session_id FROM duty_swap_requests WHERE batch_id=? LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if swap_row:
+                topics.add(_topic("session", swap_row["session_id"]))
         topics.add("dashboard:all")
     elif endpoint.startswith("admin") or endpoint in {
         "add_building",
@@ -331,17 +325,17 @@ def dashboard_state_version(user):
         )
     else:
         sessions = []
-    participant_columns = ("id", "name", "email", "role", "building_id", "building_name")
+    participant_columns = ("id", "name", "email", "role", "building_id", "building_name", "disabled")
     if user["role"] == "ADMIN":
         participants = _rows(
-            "SELECT u.id,u.name,u.email,u.role,u.building_id,b.name building_name "
-            "FROM users u JOIN buildings b ON b.id=u.building_id ORDER BY u.id",
+            "SELECT u.id,u.name,u.email,u.role,u.building_id,b.name building_name,u.disabled "
+            "FROM users u LEFT JOIN buildings b ON b.id=u.building_id ORDER BY u.id",
             (), participant_columns,
         )
         buildings = _building_profile_state()
     elif user["role"] == "HRA" and user["building_id"] is not None:
         participants = _rows(
-            "SELECT u.id,u.name,u.email,u.role,u.building_id,b.name building_name "
+            "SELECT u.id,u.name,u.email,u.role,u.building_id,b.name building_name,u.disabled "
             "FROM users u JOIN buildings b ON b.id=u.building_id "
             "WHERE u.building_id=? ORDER BY u.id",
             (user["building_id"],), participant_columns,
@@ -350,7 +344,17 @@ def dashboard_state_version(user):
     else:
         participants = []
         buildings = _building_profile_state(user["building_id"]) if user["building_id"] is not None else []
+    schedule = _rows(
+        "SELECT a.id,a.session_id,a.user_id,a.duty_date,u.name,s.shift_start,s.shift_end "
+        "FROM assignments mine JOIN assignments a "
+        "ON a.session_id=mine.session_id AND a.duty_date=mine.duty_date "
+        "JOIN users u ON u.id=a.user_id JOIN draft_sessions s ON s.id=a.session_id "
+        "WHERE mine.user_id=? ORDER BY a.session_id,a.duty_date,a.id",
+        (user["id"],),
+        ("id", "session_id", "user_id", "duty_date", "name", "shift_start", "shift_end"),
+    )
     return _digest({
+        "viewer_duty_schedule": schedule,
         "viewer": [user["id"], user["name"], user["email"], user["role"], user["building_id"], user["building_name"]],
         "sessions": sessions, "participants": participants, "buildings": buildings,
     })
@@ -360,11 +364,11 @@ def session_state_version(row, viewer):
     """Return the viewer-aware session fingerprint used by HTML and SSE."""
     session_id = row["id"]
     people = _rows(
-        "SELECT u.id,u.name,u.email,u.role,u.picture_url,o.position "
+        "SELECT u.id,u.name,u.email,u.role,u.picture_url,o.position,u.disabled "
         "FROM session_order o JOIN users u ON u.id=o.user_id "
         "WHERE o.session_id=? ORDER BY o.position",
         (session_id,),
-        ("id", "name", "email", "role", "picture_url", "position"),
+        ("id", "name", "email", "role", "picture_url", "position", "disabled"),
     )
     assignments = _rows(
         "SELECT a.id,a.user_id,u.name user_name,u.role user_role,"
@@ -378,6 +382,9 @@ def session_state_version(row, viewer):
     return _digest({
         "viewer": viewer_state,
         "session": [row["id"], row["name"], row["building_id"], row["building_name"], row["start_date"], row["end_date"], row["capacity"], row["date_order"], row["current_position"], row["status"], row["created_by"], row["creator_name"], row["created_at"]],
+        "picking_paused": row["picking_paused"],
+        "order_edit_token": row["order_edit_token"],
+        "phase_order_state": row["phase_order_state"],
         "people": people, "assignments": assignments,
         "capacities": _rows("SELECT duty_date,capacity FROM session_date_capacities WHERE session_id=? ORDER BY duty_date", (session_id,), ("duty_date", "capacity")),
         "date_treatments": _rows("SELECT duty_date,date_kind FROM session_date_overrides WHERE session_id=? ORDER BY duty_date", (session_id,), ("duty_date", "date_kind")),

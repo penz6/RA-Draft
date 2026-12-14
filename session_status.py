@@ -4,9 +4,6 @@ from core import app, audit, can_manage, current_user, db, require_csrf, roles, 
 import email_notifications as mail
 from session_pause import pause_for_phase_confirmation
 import swap_email_hooks  # noqa: F401
-import swap_view_helpers  # noqa: F401
-import swap_dashboard_live  # noqa: F401
-import swap_calendar_confirmation  # noqa: F401
 import swap_pending_ui  # noqa: F401
 
 
