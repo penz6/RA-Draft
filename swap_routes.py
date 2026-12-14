@@ -1,12 +1,14 @@
 """Duty swap routes with two-stage approval: target RA → building HRA."""
 
 import secrets
-from flask import abort, flash, redirect, render_template, request, url_for
+from flask import abort, flash, g, redirect, render_template, request, url_for
 
+import runtime_policy
 from busy_days import busy_dates_for
 from core import (
     app,
     audit,
+    building_swap_requests,
     can_manage,
     can_view_session,
     current_user,
@@ -14,9 +16,7 @@ from core import (
     login_required,
     require_csrf,
     session_row,
-    session_swap_requests,
 )
-from runtime_policy import school_today
 
 
 def _swap_action_response(session_id, message, *, category="success", status=200):
@@ -29,6 +29,33 @@ def _swap_action_response(session_id, message, *, category="success", status=200
 
     flash(message, category)
     return redirect(url_for("swap_page", session_id=session_id))
+
+
+def _swap_assignment(conn, assignment_id, building_id):
+    """Only active members of this building may exchange its closed-session shifts."""
+    if not 0 < assignment_id < 2**63:
+        return None
+    return conn.execute(
+        "SELECT a.*,u.name FROM assignments a "
+        "JOIN users u ON u.id=a.user_id JOIN draft_sessions s ON s.id=a.session_id "
+        "WHERE a.id=? AND s.building_id=? AND s.status='CLOSED' "
+        "AND u.building_id=s.building_id AND u.disabled=0",
+        (assignment_id, building_id),
+    ).fetchone()
+
+
+def _calendar_confirmation_error(session_id):
+    return _swap_action_response(
+        session_id, "Confirm that you updated the shared Google Calendar before approving this swap.",
+        category="error", status=400,
+    )
+
+
+def _past_swap_response(session_id):
+    return _swap_action_response(
+        session_id, "Past duty shifts cannot be swapped. Choose a duty date that is today or later.",
+        category="error", status=409,
+    )
 
 
 def _swap_date_collision(conn, requester_user_id, target_user_id, validated_pairs):
@@ -77,6 +104,8 @@ def _swap_date_collision(conn, requester_user_id, target_user_id, validated_pair
 
 def _apply_assignment_exchange(conn, batch_id, resolved_pairs):
     """Exchange assignment owners without violating the immediate unique-date constraint."""
+    # The page's anchor session can differ from both exchanged shifts.
+    g.swap_session_ids = {a["session_id"] for pair in resolved_pairs for a in pair}
     held_dates = {}
     for requester_assignment, target_assignment in resolved_pairs:
         held_dates[requester_assignment["id"]] = requester_assignment["duty_date"]
@@ -202,24 +231,17 @@ def swap_page(session_id):
             "SELECT a.*,u.name,u.role,s.name AS session_name FROM assignments a "
             "JOIN users u ON u.id=a.user_id "
             "JOIN draft_sessions s ON s.id=a.session_id "
-            "WHERE s.building_id=? AND s.status='CLOSED' AND a.duty_date>=? "
+            "WHERE s.building_id=? AND u.building_id=s.building_id AND u.disabled=0 "
+            "AND s.status='CLOSED' AND a.duty_date>=? "
             "ORDER BY u.name,a.duty_date,a.id",
-            (row["building_id"], school_today().isoformat()),
+            (row["building_id"], runtime_policy.school_today().isoformat()),
         ).fetchall()
 
         my_picks = [p for p in picks if p["user_id"] == user["id"]]
         other_picks = [p for p in picks if p["user_id"] != user["id"]]
 
-        other_participants = conn.execute(
-            "SELECT DISTINCT u.id, u.name FROM assignments a "
-            "JOIN users u ON u.id=a.user_id "
-            "JOIN draft_sessions s ON s.id=a.session_id "
-            "WHERE s.status='CLOSED' AND a.duty_date>=? AND u.id<>? AND u.building_id=? "
-            "ORDER BY u.name",
-            (school_today().isoformat(), user["id"], row["building_id"]),
-        ).fetchall()
-
-        swaps = session_swap_requests(session_id)
+        other_participants = list({pick["user_id"]: pick for pick in other_picks}.values())
+        swaps = building_swap_requests(row["building_id"])
 
         batches = {}
         for s in swaps:
@@ -233,7 +255,9 @@ def swap_page(session_id):
                     "target_user_id": s["target_user_id"],
                     "target_name": s["target_name"],
                     "created_at": s["created_at"],
-                    "reviewed_by": s["reviewed_by"],
+                    "viewer_is_requester": s["requester_user_id"] == user["id"],
+                    "other_name": s["target_name"] if s["requester_user_id"] == user["id"] else s["requester_name"],
+                    "manager_manual": s["manager_manual"],
                     "reviewer_name": s["reviewer_name"],
                     "pairs": [],
                 }
@@ -245,7 +269,10 @@ def swap_page(session_id):
 
         batch_list = list(batches.values())
         incoming = [b for b in batch_list if b["target_user_id"] == user["id"] and b["status"] == "PENDING"]
-        outgoing = [b for b in batch_list if b["requester_user_id"] == user["id"]]
+        my_swaps = [
+            b for b in batch_list if b["viewer_is_requester"]
+            or (b["target_user_id"] == user["id"] and b["status"] != "PENDING")
+        ]
         manager_allowed = can_manage(user, row)
         hra_review = [b for b in batch_list if b["status"] == "TARGET_APPROVED"] if manager_allowed else []
         history = [
@@ -269,7 +296,7 @@ def swap_page(session_id):
                 if manager_allowed else []
             ),
             incoming=incoming,
-            outgoing=outgoing,
+            my_swaps=my_swaps,
             hra_review=hra_review,
             history=history,
             can_manage=manager_allowed,
@@ -319,22 +346,16 @@ def manager_manual_swap(session_id):
     conn.execute("BEGIN IMMEDIATE")
     manager = current_user()
     row = session_row(session_id)
-    if not row or not can_manage(manager, row):
+    if not row or row["status"] != "CLOSED" or not can_manage(manager, row):
         conn.rollback()
         abort(403)
 
-    first = conn.execute(
-        "SELECT a.*,u.name,u.building_id FROM assignments a "
-        "JOIN users u ON u.id=a.user_id JOIN draft_sessions s ON s.id=a.session_id "
-        "WHERE a.id=? AND s.building_id=? AND s.status='CLOSED' AND a.duty_date>=?",
-        (first_assignment_id, row["building_id"], school_today().isoformat()),
-    ).fetchone()
-    second = conn.execute(
-        "SELECT a.*,u.name,u.building_id FROM assignments a "
-        "JOIN users u ON u.id=a.user_id JOIN draft_sessions s ON s.id=a.session_id "
-        "WHERE a.id=? AND s.building_id=? AND s.status='CLOSED' AND a.duty_date>=?",
-        (second_assignment_id, row["building_id"], school_today().isoformat()),
-    ).fetchone()
+    if request.form.get("google_calendar_updated") != "1":
+        conn.rollback()
+        return _calendar_confirmation_error(session_id)
+
+    first = _swap_assignment(conn, first_assignment_id, row["building_id"])
+    second = _swap_assignment(conn, second_assignment_id, row["building_id"])
 
     if not first or not second:
         conn.rollback()
@@ -352,9 +373,9 @@ def manager_manual_swap(session_id):
             category="error",
             status=400,
         )
-    if first["building_id"] != row["building_id"] or second["building_id"] != row["building_id"]:
+    if min(first["duty_date"], second["duty_date"]) < runtime_policy.school_today().isoformat():
         conn.rollback()
-        abort(403)
+        return _past_swap_response(session_id)
     if first["duty_date"] == second["duty_date"]:
         conn.rollback()
         return _swap_action_response(
@@ -443,18 +464,6 @@ def manager_manual_swap(session_id):
 def request_swap_batch(session_id):
     """Submit a batch of swap pairs (same two people, multiple dates)."""
     require_csrf()
-    user = current_user()
-    row = session_row(session_id)
-    if not row:
-        abort(404)
-    if not can_view_session(user, row):
-        abort(403)
-    if row["status"] != "CLOSED":
-        return _swap_action_response(
-            session_id, "Swaps are only available after the session is closed.",
-            category="error", status=400,
-        )
-
     my_ids = request.form.getlist("my_assignment_ids")
     target_ids = request.form.getlist("target_assignment_ids")
 
@@ -469,12 +478,6 @@ def request_swap_batch(session_id):
     except (TypeError, ValueError):
         abort(400)
 
-    if not pairs:
-        return _swap_action_response(
-            session_id, "Select at least one date to swap.",
-            category="error", status=400,
-        )
-
     if len({m for m, _ in pairs}) != len(pairs) or len({t for _, t in pairs}) != len(pairs):
         return _swap_action_response(
             session_id, "Each assignment can only appear once in a swap request.",
@@ -484,6 +487,22 @@ def request_swap_batch(session_id):
     conn = db()
     conn.execute("BEGIN IMMEDIATE")
 
+    user = current_user()
+    row = session_row(session_id)
+    if not row:
+        conn.rollback()
+        abort(404)
+    if not can_view_session(user, row):
+        conn.rollback()
+        abort(403)
+    if row["status"] != "CLOSED":
+        conn.rollback()
+        return _swap_action_response(
+            session_id, "Swaps are only available after the session is closed.",
+            category="error", status=400,
+        )
+
+    today = runtime_policy.school_today().isoformat()
     target_user_id = None
     validated_pairs = []
     for my_aid, target_aid in pairs:
@@ -494,25 +513,15 @@ def request_swap_batch(session_id):
                 category="error", status=400,
             )
 
-        my_assign = conn.execute(
-            "SELECT a.* FROM assignments a JOIN draft_sessions s ON s.id=a.session_id "
-            "WHERE a.id=? AND a.user_id=? AND s.building_id=? AND s.status='CLOSED' AND a.duty_date>=?",
-            (my_aid, user["id"], row["building_id"], school_today().isoformat()),
-        ).fetchone()
-        if not my_assign:
+        my_assign = _swap_assignment(conn, my_aid, row["building_id"])
+        if not my_assign or my_assign["user_id"] != user["id"]:
             conn.rollback()
             return _swap_action_response(
                 session_id, "One of your selected assignments is not valid.",
                 category="error", status=400,
             )
 
-        target_assign = conn.execute(
-            "SELECT a.*, u.building_id FROM assignments a "
-            "JOIN users u ON u.id=a.user_id "
-            "JOIN draft_sessions s ON s.id=a.session_id "
-            "WHERE a.id=? AND s.building_id=? AND s.status='CLOSED' AND a.duty_date>=?",
-            (target_aid, row["building_id"], school_today().isoformat()),
-        ).fetchone()
+        target_assign = _swap_assignment(conn, target_aid, row["building_id"])
         if not target_assign or target_assign["user_id"] == user["id"]:
             conn.rollback()
             return _swap_action_response(
@@ -527,12 +536,9 @@ def request_swap_batch(session_id):
                 category="error", status=400,
             )
 
-        if target_assign["building_id"] != row["building_id"]:
+        if min(my_assign["duty_date"], target_assign["duty_date"]) < today:
             conn.rollback()
-            return _swap_action_response(
-                session_id, "Swaps can only be made with someone in the same building.",
-                category="error", status=400,
-            )
+            return _past_swap_response(session_id)
 
         if target_user_id is None:
             target_user_id = target_assign["user_id"]
@@ -599,6 +605,70 @@ def request_swap_batch(session_id):
     )
 
 
+def _resolve_swap_approval(conn, session, rows):
+    """Recheck both owners and dates under the write lock at each approval."""
+    resolved_pairs = []
+    session_id = session["id"]
+    today = runtime_policy.school_today().isoformat()
+    if session["status"] != "CLOSED":
+        conn.rollback()
+        return None, _swap_action_response(session_id, "This session is open.", category="error", status=409)
+    requester_user_id = rows[0]["requester_user_id"]
+    target_user_id = rows[0]["target_user_id"]
+    seen_requester_assignments = set()
+    seen_target_assignments = set()
+
+    for row in rows:
+        if (row["session_id"] != session_id or row["requester_user_id"] != requester_user_id
+                or row["target_user_id"] != target_user_id):
+            conn.rollback()
+            return None, _swap_action_response(
+                session_id, "This swap batch is inconsistent and cannot be approved.",
+                category="error", status=409,
+            )
+        if row["requester_assignment_id"] in seen_requester_assignments or row["target_assignment_id"] in seen_target_assignments:
+            conn.rollback()
+            return None, _swap_action_response(
+                session_id, "This swap batch repeats an assignment and cannot be approved.",
+                category="error", status=409,
+            )
+        seen_requester_assignments.add(row["requester_assignment_id"])
+        seen_target_assignments.add(row["target_assignment_id"])
+
+        req_assign = _swap_assignment(conn, row["requester_assignment_id"], session["building_id"])
+        target_assign = _swap_assignment(conn, row["target_assignment_id"], session["building_id"])
+        if (not req_assign or not target_assign or req_assign["user_id"] != requester_user_id
+                or target_assign["user_id"] != target_user_id):
+            conn.rollback()
+            return None, _swap_action_response(
+                session_id,
+                "One or both assignments have changed. Swap cannot be approved.",
+                category="error", status=409,
+            )
+        if min(req_assign["duty_date"], target_assign["duty_date"]) < today:
+            conn.rollback()
+            return None, _past_swap_response(session_id)
+        if req_assign["duty_date"] == target_assign["duty_date"]:
+            conn.rollback()
+            return None, _swap_action_response(
+                session_id,
+                "The swap now contains two assignments on the same duty date and cannot be approved.",
+                category="error", status=409,
+            )
+        resolved_pairs.append((req_assign, target_assign))
+
+    if _swap_date_collision(conn, requester_user_id, target_user_id, resolved_pairs):
+        conn.rollback()
+        return None, _swap_action_response(
+            session_id,
+            "The schedule changed and this swap would now leave one of the RAs assigned twice on the same duty date.",
+            category="error",
+            status=409,
+        )
+
+    return resolved_pairs, None
+
+
 @app.route("/swaps/batch/<batch_id>/target-review", methods=["POST"])
 @login_required
 def target_review_swap(batch_id):
@@ -608,9 +678,12 @@ def target_review_swap(batch_id):
     if action not in ("APPROVE", "REJECT"):
         abort(400)
 
-    user = current_user()
     conn = db()
     conn.execute("BEGIN IMMEDIATE")
+    user = current_user()
+    if not user:
+        conn.rollback()
+        abort(403)
 
     rows = conn.execute(
         "SELECT * FROM duty_swap_requests WHERE batch_id=?",
@@ -632,6 +705,15 @@ def target_review_swap(batch_id):
                 session_id, "This swap request is no longer pending.",
                 category="error", status=409,
             )
+
+    if action == "APPROVE":
+        draft = session_row(session_id)
+        if not draft or user["building_id"] != draft["building_id"]:
+            conn.rollback()
+            abort(403)
+        _, error = _resolve_swap_approval(conn, draft, rows)
+        if error:
+            return error
 
     new_status = "TARGET_APPROVED" if action == "APPROVE" else "REJECTED"
     conn.execute(
@@ -665,14 +747,15 @@ def hra_review_swap(batch_id):
     if action not in ("APPROVE", "REJECT"):
         abort(400)
 
-    manager = current_user()
     conn = db()
     conn.execute("BEGIN IMMEDIATE")
+    manager = current_user()
+    if not manager:
+        conn.rollback()
+        abort(403)
 
     rows = conn.execute(
-        "SELECT sr.*, s.building_id FROM duty_swap_requests sr "
-        "JOIN draft_sessions s ON s.id=sr.session_id "
-        "WHERE sr.batch_id=?",
+        "SELECT * FROM duty_swap_requests WHERE batch_id=?",
         (batch_id,),
     ).fetchall()
     if not rows:
@@ -687,7 +770,7 @@ def hra_review_swap(batch_id):
         abort(403)
 
     for row in rows:
-        if row["status"] != "TARGET_APPROVED":
+        if row["session_id"] != session_id or row["status"] != "TARGET_APPROVED":
             conn.rollback()
             return _swap_action_response(
                 session_id, "This swap batch is not ready for HRA review.",
@@ -709,63 +792,13 @@ def hra_review_swap(batch_id):
         conn.commit()
         return _swap_action_response(session_id, "Swap batch rejected.")
 
-    resolved_pairs = []
-    requester_user_id = rows[0]["requester_user_id"]
-    target_user_id = rows[0]["target_user_id"]
-    seen_requester_assignments = set()
-    seen_target_assignments = set()
-
-    for row in rows:
-        if row["requester_user_id"] != requester_user_id or row["target_user_id"] != target_user_id:
-            conn.rollback()
-            return _swap_action_response(
-                session_id, "This swap batch is inconsistent and cannot be approved.",
-                category="error", status=409,
-            )
-        if row["requester_assignment_id"] in seen_requester_assignments or row["target_assignment_id"] in seen_target_assignments:
-            conn.rollback()
-            return _swap_action_response(
-                session_id, "This swap batch repeats an assignment and cannot be approved.",
-                category="error", status=409,
-            )
-        seen_requester_assignments.add(row["requester_assignment_id"])
-        seen_target_assignments.add(row["target_assignment_id"])
-
-        req_assign = conn.execute(
-            "SELECT a.* FROM assignments a JOIN draft_sessions s ON s.id=a.session_id "
-            "WHERE a.id=? AND a.user_id=? AND s.building_id=? AND s.status='CLOSED'",
-            (row["requester_assignment_id"], row["requester_user_id"], session["building_id"]),
-        ).fetchone()
-        target_assign = conn.execute(
-            "SELECT a.* FROM assignments a JOIN draft_sessions s ON s.id=a.session_id "
-            "WHERE a.id=? AND a.user_id=? AND s.building_id=? AND s.status='CLOSED'",
-            (row["target_assignment_id"], row["target_user_id"], session["building_id"]),
-        ).fetchone()
-
-        if not req_assign or not target_assign:
-            conn.rollback()
-            return _swap_action_response(
-                session_id,
-                "One or both assignments have changed. Swap cannot be approved.",
-                category="error", status=409,
-            )
-        if req_assign["duty_date"] == target_assign["duty_date"]:
-            conn.rollback()
-            return _swap_action_response(
-                session_id,
-                "The swap now contains two assignments on the same duty date and cannot be approved.",
-                category="error", status=409,
-            )
-        resolved_pairs.append((req_assign, target_assign))
-
-    if _swap_date_collision(conn, requester_user_id, target_user_id, resolved_pairs):
+    if request.form.get("google_calendar_updated") != "1":
         conn.rollback()
-        return _swap_action_response(
-            session_id,
-            "The schedule changed and this swap would now leave one of the RAs assigned twice on the same duty date.",
-            category="error",
-            status=409,
-        )
+        return _calendar_confirmation_error(session_id)
+
+    resolved_pairs, error = _resolve_swap_approval(conn, session, rows)
+    if error:
+        return error
 
     _apply_assignment_exchange(conn, batch_id, resolved_pairs)
 
@@ -789,9 +822,12 @@ def hra_review_swap(batch_id):
 def cancel_swap_batch(batch_id):
     """Requester cancels their own PENDING or TARGET_APPROVED swap batch."""
     require_csrf()
-    user = current_user()
     conn = db()
     conn.execute("BEGIN IMMEDIATE")
+    user = current_user()
+    if not user:
+        conn.rollback()
+        abort(403)
 
     rows = conn.execute(
         "SELECT * FROM duty_swap_requests WHERE batch_id=?",

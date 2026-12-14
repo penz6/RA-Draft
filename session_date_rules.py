@@ -1,12 +1,17 @@
 from flask import abort, flash, redirect, request, url_for
 
 from core import (
+    DATE_KIND_AUTO,
+    DATE_KIND_FORM_CHOICES,
+    DATE_KIND_LABELS,
+    DATE_KIND_NO_DUTY,
     app,
     audit,
     calendar_dates,
     can_manage,
     current_user,
     db,
+    effective_date_kind,
     normalize_date_order,
     participant_count,
     require_csrf,
@@ -14,13 +19,6 @@ from core import (
     session_row,
 )
 from session_pause import pause_for_phase_confirmation
-from date_exceptions import (
-    DATE_KIND_AUTO,
-    DATE_KIND_FORM_CHOICES,
-    DATE_KIND_LABELS,
-    DATE_KIND_NO_DUTY,
-    effective_date_kind,
-)
 
 
 def _locked_manager_session(conn, session_id):

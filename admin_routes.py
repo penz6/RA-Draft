@@ -12,6 +12,7 @@ from core import (
     clean_single_line,
     current_user,
     db,
+    impersonator_user,
     require_csrf,
     roles,
 )
@@ -510,10 +511,10 @@ def delete_user(user_id):
 def impersonate_user(user_id):
     """Allow only a full administrator to view the portal as another user."""
     require_csrf()
-    actor = current_user()
-    # Keep this explicit check in addition to the route decorator: impersonation
-    # must never be inherited by constrained administrative capabilities.
-    if not actor or actor["role"] != "ADMIN" or actor["admin_lite"]:
+    conn = db()
+    conn.execute("BEGIN IMMEDIATE")
+    actor = _require_locked_admin(conn)
+    if actor["admin_lite"] or actor["is_prostaff"]:
         abort(403)
     if session.get("impersonator_uid"):
         flash("Cannot nest impersonation sessions.", "error")
@@ -522,7 +523,6 @@ def impersonate_user(user_id):
         flash("You are already signed in as this user.", "info")
         return redirect(url_for("admin"))
 
-    conn = db()
     target = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     if not target:
         abort(404)
@@ -552,19 +552,17 @@ def impersonate_user(user_id):
 def stop_impersonation():
     """Exit an active impersonation session and restore the original administrator."""
     require_csrf()
-    impersonator_uid = session.pop("impersonator_uid", None)
-    if not impersonator_uid or not isinstance(impersonator_uid, int):
+    if "impersonator_uid" not in session:
         return redirect(url_for("dashboard"))
 
     conn = db()
-    admin_user = conn.execute(
-        "SELECT * FROM users WHERE id=? AND disabled=0 AND role='ADMIN'",
-        (impersonator_uid,),
-    ).fetchone()
+    conn.execute("BEGIN IMMEDIATE")
+    admin_user = impersonator_user()
     if not admin_user:
         session.clear()
         return redirect(url_for("login"))
 
+    session.pop("impersonator_uid")
     impersonated_uid = session.get("uid")
     session["uid"] = admin_user["id"]
     audit(

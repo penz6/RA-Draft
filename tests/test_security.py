@@ -143,6 +143,13 @@ class SecurityTestCase(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_non_ascii_csrf_is_rejected(self):
+        self.login_as(self.add_user(sub="admin", email="admin@rwu.edu", name="Admin", role="ADMIN"))
+        response = self.request("post", "/admin/buildings", data={"name": "North", "csrf": "é"})
+        self.assertEqual(response.status_code, 400)
+        with app.app_context():
+            self.assertIsNone(db().execute("SELECT 1 FROM buildings").fetchone())
+
     def test_hra_cannot_manage_another_building(self):
         first = self.add_building("First Hall")
         second = self.add_building("Second Hall")

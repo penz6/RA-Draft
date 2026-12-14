@@ -16,6 +16,7 @@ os.environ.setdefault(
 
 import portal_app  # noqa: E402,F401
 from core import app, db  # noqa: E402
+from live_updates import live_event_broker  # noqa: E402
 
 
 class DutySwapTestCase(unittest.TestCase):
@@ -224,6 +225,79 @@ class DutySwapTestCase(unittest.TestCase):
             swap = db().execute("SELECT * FROM duty_swap_requests ORDER BY id DESC").fetchone()
             self.assertEqual(swap["target_assignment_id"], target_id)
             self.assertEqual(swap["status"], "PENDING")
+
+        # The newer closed session is now the anchor for the building page.
+        path = f"/swaps/building/{data['building_id']}"
+        batch = swap["batch_id"]
+        self.assertIn(f"/swaps/batch/{batch}/cancel", self.request("get", path).get_data(as_text=True))
+        csrf = self.login_as(data["ra2_id"])
+        review = f"/swaps/batch/{batch}/target-review"
+        self.assertIn(review, self.request("get", path).get_data(as_text=True))
+        self.request("post", review, data={"csrf": csrf, "action": "APPROVE"})
+        csrf = self.login_as(data["hra_id"])
+        approval = f"/swaps/batch/{batch}/hra-review"
+        self.assertIn(approval, self.request("get", path).get_data(as_text=True))
+        listener = live_event_broker.subscribe()
+        try:
+            response = self.request(
+                "post", approval, headers={"X-RA-Draft-Async": "1"},
+                data={"csrf": csrf, "action": "APPROVE", "google_calendar_updated": "1"},
+            )
+            self.assertEqual(response.status_code, 200)
+            topics = listener.get(timeout=0.5)
+            self.assertIn(f"session:{data['session_id']}", topics)
+            self.assertIn(f"session:{second_session_id}", topics)
+            self.assertNotIn("session:all", topics)
+        finally:
+            live_event_broker.unsubscribe(listener)
+
+    def test_manager_swap_and_final_approval_require_calendar_confirmation(self):
+        data = self.create_closed_session_with_assignments()
+        csrf = self.login_as(data["hra_id"])
+        headers = {"X-RA-Draft-Async": "1"}
+        manual = self.request(
+            "post", f"/swaps/session/{data['session_id']}/manager-swap", headers=headers,
+            data={"csrf": csrf, "first_assignment_id": data["a1"], "second_assignment_id": data["b1"]},
+        )
+        self.assertEqual(manual.status_code, 400)
+        self.assertIn("Google Calendar", manual.get_json()["message"])
+        with app.app_context():
+            db().execute(
+                "INSERT INTO duty_swap_requests(session_id,requester_user_id,requester_assignment_id,"
+                "target_user_id,target_assignment_id,status,batch_id) VALUES(?,?,?,?,?,'TARGET_APPROVED','check')",
+                (data["session_id"], data["ra1_id"], data["a1"], data["ra2_id"], data["b1"]),
+            )
+            db().commit()
+        approval = self.request(
+            "post", "/swaps/batch/check/hra-review", headers=headers,
+            data={"csrf": csrf, "action": "APPROVE"},
+        )
+        self.assertEqual(approval.status_code, 400)
+        self.assertIn("Google Calendar", approval.get_json()["message"])
+        with app.app_context():
+            self.assertEqual(db().execute("SELECT status FROM duty_swap_requests").fetchone()[0], "TARGET_APPROVED")
+
+    def test_manager_cannot_approve_after_participant_moves_buildings(self):
+        data = self.create_closed_session_with_assignments()
+        other = self.add_building("Cedar")
+        with app.app_context():
+            db().execute(
+                "INSERT INTO duty_swap_requests(session_id,requester_user_id,requester_assignment_id,"
+                "target_user_id,target_assignment_id,status,batch_id) VALUES(?,?,?,?,?,'TARGET_APPROVED','moved')",
+                (data["session_id"], data["ra1_id"], data["a1"], data["ra2_id"], data["b1"]),
+            )
+            db().execute("UPDATE users SET building_id=? WHERE id=?", (other, data["ra2_id"]))
+            db().commit()
+        csrf = self.login_as(data["hra_id"])
+        response = self.request(
+            "post", "/swaps/batch/moved/hra-review",
+            data={"csrf": csrf, "action": "APPROVE", "google_calendar_updated": "1"},
+            headers={"X-RA-Draft-Async": "1"},
+        )
+        self.assertEqual(response.status_code, 409)
+        with app.app_context():
+            self.assertEqual(db().execute("SELECT user_id FROM assignments WHERE id=?", (data["a1"],)).fetchone()[0],
+                             data["ra1_id"])
 
     def test_full_two_stage_swap_flow(self):
         data = self.create_closed_session_with_assignments()

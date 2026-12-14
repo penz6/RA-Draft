@@ -144,20 +144,21 @@ class RuntimePolicyTestCase(unittest.TestCase):
             db().commit()
 
         path = f"/swaps/session/{session_id}/manager-swap"
-        with app.test_request_context(path, method="POST", base_url="https://ci.local"):
-            conn = db()
-            conn.execute("BEGIN IMMEDIATE")
-            user = conn.execute("SELECT * FROM users WHERE id=?", (admin_id,)).fetchone()
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess["uid"], sess["csrf"] = admin_id, "token"
+
+        # The initial read sees a closed session. The locked read sees it reopened.
+        def read_session(session_id):
             row = core.session_row(session_id)
-            self.assertEqual(request_endpoint(), "manager_manual_swap")
-            self.assertFalse(core.can_manage(user, row))
-            conn.rollback()
+            return row if db().in_transaction else dict(row, status="CLOSED")
 
-
-def request_endpoint():
-    from flask import request
-
-    return request.endpoint
+        with patch("swap_routes.session_row", side_effect=read_session):
+            response = client.post(path, base_url="https://ci.local", data={
+                "csrf": "token", "google_calendar_updated": "1",
+                "first_assignment_id": "1", "second_assignment_id": "2",
+            })
+        self.assertEqual(response.status_code, 403)
 
 
 if __name__ == "__main__":

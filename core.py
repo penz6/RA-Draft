@@ -5,16 +5,16 @@ import re
 import secrets
 import sqlite3
 import unicodedata
-from collections import defaultdict
 from datetime import date, datetime, timedelta
 from functools import wraps
 from pathlib import Path
-
 
 from authlib.integrations.flask_client import OAuth
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from werkzeug.exceptions import SecurityError
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+import runtime_policy
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = os.environ.get("DATABASE_PATH", str(BASE_DIR / "ra_draft.db"))
@@ -178,11 +178,13 @@ CREATE TABLE IF NOT EXISTS draft_sessions (
   start_date TEXT NOT NULL,
   end_date TEXT NOT NULL,
   shift_start TEXT NOT NULL DEFAULT '19:00',
-  shift_end TEXT NOT NULL DEFAULT '07:00',
+  shift_end TEXT NOT NULL DEFAULT '08:00',
   capacity INTEGER NOT NULL DEFAULT 2,
   date_order TEXT NOT NULL DEFAULT 'WEEKDAYS_FIRST'
     CHECK(date_order IN ('WEEKDAYS_FIRST','CHRONOLOGICAL','WEEKENDS_FIRST')),
   current_position INTEGER NOT NULL DEFAULT 1,
+  order_edit_token TEXT,
+  phase_order_state INTEGER NOT NULL DEFAULT 0 CHECK(phase_order_state IN (0,1,2)),
   picking_paused INTEGER NOT NULL DEFAULT 0 CHECK(picking_paused IN (0,1)),
   created_by INTEGER NOT NULL REFERENCES users(id),
   status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CLOSED')),
@@ -455,6 +457,32 @@ def migrate_schema(conn):
             "ALTER TABLE draft_sessions ADD COLUMN picking_paused INTEGER NOT NULL "
             "DEFAULT 0 CHECK(picking_paused IN (0,1))"
         )
+    if "order_edit_token" not in session_columns:
+        conn.execute("ALTER TABLE draft_sessions ADD COLUMN order_edit_token TEXT")
+    # 0: first phase, 1: awaiting confirmation, 2: second-phase order confirmed.
+    if "phase_order_state" not in session_columns:
+        conn.execute(
+            "ALTER TABLE draft_sessions ADD COLUMN phase_order_state INTEGER NOT NULL "
+            "DEFAULT 0 CHECK(phase_order_state IN (0,1,2))"
+        )
+    conn.execute(
+        "UPDATE draft_sessions SET shift_start=?, shift_end=? "
+        "WHERE shift_start='19:00' AND shift_end='07:00'",
+        (runtime_policy.DUTY_SHIFT_START, runtime_policy.DUTY_SHIFT_END),
+    )
+    # The original baseline schema used 07:00 as its SQL default. Normal app
+    # creation now writes 08:00 explicitly, but this trigger also protects any
+    # future internal insert that relies on the legacy database default.
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS normalize_duty_shift_end_after_insert
+        AFTER INSERT ON draft_sessions
+        WHEN NEW.shift_start='19:00' AND NEW.shift_end='07:00'
+        BEGIN
+          UPDATE draft_sessions SET shift_end='08:00' WHERE id=NEW.id;
+        END;
+        """
+    )
     if "first_closed_at" not in session_columns:
         conn.execute("ALTER TABLE draft_sessions ADD COLUMN first_closed_at TEXT")
         # Preserve the one-time notification state for sessions which were
@@ -858,12 +886,15 @@ def require_csrf():
     """Verify CSRF token on modifying form submissions or abort with HTTP 400."""
     supplied = request.form.get("csrf", "")
     expected = session.get("csrf", "")
-    if not expected or not secrets.compare_digest(supplied, expected):
+    if not expected or not supplied.isascii() or not secrets.compare_digest(supplied, expected):
         abort(400)
 
 
 def current_user():
     """Fetch the currently authenticated, enabled user from the database session."""
+    if "impersonator_uid" in session and impersonator_user() is None:
+        session.clear()
+        return None
     uid = session.get("uid")
     if not isinstance(uid, int):
         if uid is not None:
@@ -893,7 +924,7 @@ def impersonator_user():
         "LEFT JOIN buildings ON buildings.id=users.building_id WHERE users.id=?",
         (impersonator_uid,),
     ).fetchone()
-    if admin is None or bool(admin["disabled"]) or admin["role"] != "ADMIN":
+    if not admin or admin["disabled"] or admin["role"] != "ADMIN" or admin["admin_lite"] or admin["is_prostaff"]:
         return None
     return admin
 
@@ -920,6 +951,9 @@ def login_required(fn):
 
 def roles(*allowed):
     """Route decorator requiring a user to hold at least one of the specified roles."""
+    if "HRA" in allowed and "ADMIN" not in allowed:
+        allowed += ("ADMIN",)
+
     def deco(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
@@ -1095,6 +1129,8 @@ def natural_date_kind(date_string):
 
 def date_kind_overrides(session_id):
     """Retrieve explicit weekday/weekend/no-duty overrides for a session."""
+    if session_id is None:
+        return {}
     rows = db().execute(
         "SELECT duty_date, date_kind FROM session_date_overrides WHERE session_id=?",
         (session_id,),
@@ -1115,8 +1151,9 @@ def effective_date_kind(row, duty_date, overrides=None):
 
 def date_kinds_for(row):
     """Map each date in session to its effective date kind."""
+    overrides = date_kind_overrides(_session_id(row))
     return {
-        duty_date: effective_date_kind(row, duty_date)
+        duty_date: effective_date_kind(row, duty_date, overrides)
         for duty_date in calendar_dates(row)
     }
 
@@ -1124,17 +1161,13 @@ def date_kinds_for(row):
 def dates_for(row):
     """Return selectable dates sorted according to the session date ordering rules."""
     kinds = date_kinds_for(row)
-    days = [date.fromisoformat(v) for v in calendar_dates(row) if kinds[v] != DATE_KIND_NO_DUTY]
-    try:
-        order = normalize_date_order(row["date_order"])
-    except (IndexError, KeyError, TypeError, ValueError):
-        order = DATE_ORDER_WEEKDAYS_FIRST
-
+    days = [day for day, kind in kinds.items() if kind != DATE_KIND_NO_DUTY]
+    order = normalize_date_order(row["date_order"])
     if order == DATE_ORDER_WEEKDAYS_FIRST:
-        days.sort(key=lambda item: (kinds[item.isoformat()] != DATE_KIND_WEEKDAY, item))
+        days.sort(key=lambda day: kinds[day] != DATE_KIND_WEEKDAY)
     elif order == DATE_ORDER_WEEKENDS_FIRST:
-        days.sort(key=lambda item: (kinds[item.isoformat()] != DATE_KIND_WEEKEND, item))
-    return [item.isoformat() for item in days]
+        days.sort(key=lambda day: kinds[day] != DATE_KIND_WEEKEND)
+    return days
 
 
 def capacity_overrides(session_id):
@@ -1154,21 +1187,25 @@ def capacities_for(row):
     session_id = _session_id(row)
     overrides = capacity_overrides(session_id) if session_id is not None else {}
     kinds = date_kinds_for(row)
-    base_capacity = int(row["capacity"])
-    capacities = {}
-    for duty_date in calendar_dates(row):
-        if kinds[duty_date] == DATE_KIND_NO_DUTY:
-            capacities[duty_date] = 0
-        elif duty_date in overrides:
-            capacities[duty_date] = overrides[duty_date]
-        else:
-            capacities[duty_date] = base_capacity
-    return capacities
+    return {
+        day: 0 if kind == DATE_KIND_NO_DUTY else overrides.get(day, row["capacity"])
+        for day, kind in kinds.items()
+    }
 
 
 def effective_capacity(row, duty_date):
     """Get staffing capacity for a specific date in a draft session."""
-    return capacities_for(row).get(duty_date, int(row["capacity"]))
+    if effective_date_kind(row, duty_date) == DATE_KIND_NO_DUTY:
+        return 0
+    session_id = _session_id(row)
+    if session_id is None:
+        return row["capacity"]
+    override = db().execute(
+        "SELECT capacity FROM session_date_capacities "
+        "WHERE session_id=? AND duty_date=?",
+        (session_id, duty_date),
+    ).fetchone()
+    return override["capacity"] if override else row["capacity"]
 
 
 def assignment_counts(session_id):
@@ -1200,7 +1237,7 @@ def session_complete(row):
     """Check if all required slots on all active duty dates have been filled."""
     session_id = _session_id(row)
     if session_id is None:
-        return True
+        return False
     counts = assignment_counts(session_id)
     capacities = capacities_for(row)
     return all(counts.get(duty_date, 0) >= capacity for duty_date, capacity in capacities.items())
@@ -1217,51 +1254,27 @@ def user_assignment_dates(session_id, user_id):
     }
 
 
-def selectable_dates(row, user_id, *, _precomputed=None):
-    """Return dates open and eligible for selection by a specific participant."""
+def open_phase_dates(row):
+    """Return open dates in the first unfinished phase, before user exclusions."""
     session_id = _session_id(row)
     if session_id is None:
         return []
-
-    if _precomputed is not None:
-        globally_open = _precomputed["globally_open"]
-        user_assignments = _precomputed["user_assignments"].get(user_id, set())
-    else:
-        counts = assignment_counts(session_id)
-        capacities = capacities_for(row)
+    counts = assignment_counts(session_id)
+    available = [day for day, capacity in capacities_for(row).items() if counts.get(day, 0) < capacity]
+    order = normalize_date_order(row["date_order"])
+    first_kind = {
+        DATE_ORDER_WEEKDAYS_FIRST: DATE_KIND_WEEKDAY,
+        DATE_ORDER_WEEKENDS_FIRST: DATE_KIND_WEEKEND,
+    }.get(order)
+    if first_kind:
         kinds = date_kinds_for(row)
-        user_assignments = user_assignment_dates(session_id, user_id)
+        return [day for day in available if kinds[day] == first_kind] or available
+    return available
 
-        globally_open = [
-            duty_date
-            for duty_date in dates_for(row)
-            if capacities[duty_date] > 0
-            and counts.get(duty_date, 0) < capacities[duty_date]
-        ]
 
-        order = normalize_date_order(row["date_order"])
-        if order == DATE_ORDER_WEEKDAYS_FIRST:
-            weekday_phase = [
-                duty_date
-                for duty_date in globally_open
-                if kinds[duty_date] == DATE_KIND_WEEKDAY
-            ]
-            if weekday_phase:
-                globally_open = weekday_phase
-        elif order == DATE_ORDER_WEEKENDS_FIRST:
-            weekend_phase = [
-                duty_date
-                for duty_date in globally_open
-                if kinds[duty_date] == DATE_KIND_WEEKEND
-            ]
-            if weekend_phase:
-                globally_open = weekend_phase
-
-    return [
-        duty_date
-        for duty_date in globally_open
-        if duty_date not in user_assignments
-    ]
+def selectable_dates(row, user_id):
+    assigned = user_assignment_dates(_session_id(row), user_id)
+    return [day for day in open_phase_dates(row) if day not in assigned]
 
 
 def selection_phase_label(row):
@@ -1297,7 +1310,8 @@ def selection_phase_label(row):
 def next_picker(session_id):
     """Identify the participant whose turn it is to pick a shift in the round robin."""
     row = session_row(session_id)
-    if not row or session_complete(row):
+    available = set(open_phase_dates(row)) if row else set()
+    if not available:
         return None
 
     active = db().execute(
@@ -1313,7 +1327,7 @@ def next_picker(session_id):
     rotated = [item for item in active if item["position"] >= start_position]
     rotated.extend(item for item in active if item["position"] < start_position)
     for participant in rotated:
-        if selectable_dates(row, participant["id"]):
+        if available.difference(user_assignment_dates(session_id, participant["id"])):
             return participant
     return None
 
@@ -1353,44 +1367,36 @@ def advance_turn(session_id, after_user_id):
 
 
 def user_upcoming_shifts(user_id):
-    """Retrieve upcoming or active assigned duty shifts for a user across all sessions."""
-    today_str = date.today().isoformat()
+    """Collect the viewer's upcoming shifts and partners in one ordered query."""
     rows = db().execute(
         "SELECT a.id AS assignment_id, a.duty_date, s.id AS session_id, s.name AS session_name, "
-        "s.status AS session_status, b.name AS building_name "
-        "FROM assignments a "
+        "s.status AS session_status, s.shift_start, s.shift_end, b.name AS building_name, "
+        "u.name AS partner_name FROM assignments a "
         "JOIN draft_sessions s ON s.id=a.session_id "
         "JOIN buildings b ON b.id=s.building_id "
-        "WHERE a.user_id=? AND a.duty_date >= ? "
-        "ORDER BY a.duty_date ASC, s.id ASC",
-        (user_id, today_str),
-    ).fetchall()
-
-    shifts = []
-    for r in rows:
-        partners = db().execute(
-            "SELECT u.name FROM assignments a "
-            "JOIN users u ON u.id=a.user_id "
-            "WHERE a.session_id=? AND a.duty_date=? AND a.user_id<>? "
-            "ORDER BY a.id",
-            (r["session_id"], r["duty_date"], user_id),
-        ).fetchall()
-        shifts.append({
-            "assignment_id": r["assignment_id"],
-            "duty_date": r["duty_date"],
-            "session_id": r["session_id"],
-            "session_name": r["session_name"],
-            "session_status": r["session_status"],
-            "building_name": r["building_name"],
-            "partner_names": [p["name"] for p in partners],
-        })
-    return shifts
+        "LEFT JOIN assignments p ON p.session_id=a.session_id AND p.duty_date=a.duty_date "
+        "AND p.user_id<>a.user_id LEFT JOIN users u ON u.id=p.user_id "
+        "WHERE a.user_id=? AND a.duty_date>=? ORDER BY a.duty_date,s.id,p.id",
+        (user_id, runtime_policy.school_today().isoformat()),
+    )
+    shifts = {}
+    for row in rows:
+        key = row["assignment_id"]
+        if key not in shifts:
+            shift = dict(row)
+            del shift["partner_name"]
+            shift["partner_names"] = []
+            shifts[key] = shift
+        if row["partner_name"] is not None:
+            shifts[key]["partner_names"].append(row["partner_name"])
+    return list(shifts.values())
 
 
-def session_swap_requests(session_id):
-    """Retrieve all swap requests for a session with requester and target participant details."""
+def building_swap_requests(building_id):
+    """Include requests from every closed session in the building workspace."""
     return db().execute(
-        "SELECT sr.*, "
+        "SELECT sr.*, EXISTS(SELECT 1 FROM audit_log WHERE target_type='swap_request' "
+        "AND target_id=sr.id AND action='swap.manager_manual') AS manager_manual, "
         "u1.name AS requester_name, a1.duty_date AS requester_date, "
         "u2.name AS target_name, a2.duty_date AS target_date, "
         "ur.name AS reviewer_name "
@@ -1400,7 +1406,8 @@ def session_swap_requests(session_id):
         "JOIN users u2 ON u2.id=sr.target_user_id "
         "JOIN assignments a2 ON a2.id=sr.target_assignment_id "
         "LEFT JOIN users ur ON ur.id=sr.reviewed_by "
-        "WHERE sr.session_id=? "
+        "JOIN draft_sessions s ON s.id=sr.session_id "
+        "WHERE s.building_id=? AND s.status='CLOSED' "
         "ORDER BY CASE sr.status WHEN 'PENDING' THEN 0 WHEN 'TARGET_APPROVED' THEN 1 ELSE 2 END, sr.created_at DESC",
-        (session_id,),
+        (building_id,),
     ).fetchall()

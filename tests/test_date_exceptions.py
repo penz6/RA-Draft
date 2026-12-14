@@ -16,6 +16,7 @@ import portal_app  # noqa: E402,F401
 from core import (  # noqa: E402
     DATE_KIND_NO_DUTY,
     DATE_KIND_WEEKDAY,
+    DATE_KIND_WEEKEND,
     app,
     db,
     effective_capacity,
@@ -26,7 +27,6 @@ from core import (  # noqa: E402
     session_row,
     total_slots,
 )
-from date_exceptions import DATE_KIND_WEEKEND  # noqa: E402
 
 
 class DateExceptionTestCase(unittest.TestCase):
@@ -116,6 +116,7 @@ class DateExceptionTestCase(unittest.TestCase):
             self.assertEqual(
                 effective_date_kind(row, "2026-08-15"),
                 DATE_KIND_WEEKDAY,
+    DATE_KIND_WEEKEND,
             )
             self.assertEqual(selectable_dates(row, ra_id), ["2026-08-15"])
 

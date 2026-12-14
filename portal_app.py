@@ -6,10 +6,6 @@ from authlib.integrations.base_client.errors import OAuthError
 from flask import abort, flash, redirect, render_template, request, session, url_for
 from requests.exceptions import RequestException
 
-# Install the additive account-status migration and current_user enforcement
-# before importing current_user into this module or any route modules.
-import core  # noqa: F401
-import account_status  # noqa: F401
 from core import (
     ADMIN_EMAILS,
     app,
@@ -386,7 +382,6 @@ def dashboard_live_fragments():
     return {"version": version, "fragments": fragments}
 
 
-import round_robin  # noqa: E402,F401
 from prostaff import _duty_display_date
 import busy_days  # noqa: E402,F401
 from live_updates import dashboard_state_version  # noqa: E402
